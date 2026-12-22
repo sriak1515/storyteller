@@ -4,6 +4,7 @@
 !/yarn.lock
 !/.yarnrc.yml
 !/.yarn
+!/tsconfig.json
 !/libraries/fs
 /libraries/fs/node_modules
 /libraries/fs/index.js
@@ -67,3 +68,22 @@ __tests__
 /docker
 
 **/whisper.cpp/**
+
+# Downstream mobile verification image context.
+!/.forgejo/
+!/applications/docs/package.json
+!/applications/mobile/
+!/applications/web/
+!/config/
+!/libraries/
+!/scripts/verify-kostoryteller
+!/scripts/verify-kostoryteller-in-container
+!/scripts/generate-kostoryteller-release
+!/scripts/publish-kostoryteller-release
+!/scripts/release-kostoryteller-dry-run
+!/scripts/validate-kostoryteller-release
+!/tests/
+!/tests/*.py
+**/node_modules/
+**/.expo/
+/applications/mobile/android/

@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+
+import json
+import mimetypes
+import os
+import re
+import secrets
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+TAG = re.compile(
+    r"^mobile-v((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))-ko\.([1-9][0-9]*)$"
+)
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_arguments):
+        return None
+
+
+class Forgejo:
+    def __init__(self):
+        api = os.environ.get("FORGEJO_API_URL", "")
+        repository = os.environ.get("FORGEJO_REPOSITORY", "")
+        self.token = os.environ.get("FORGEJO_RELEASE_TOKEN", "")
+        if not api or not repository or not self.token:
+            raise ValueError("Forgejo API URL, repository, and token are required")
+        self.base = f"{api.rstrip('/')}/repos/{repository}"
+        self.opener = urllib.request.build_opener(NoRedirect)
+
+    def request(self, method, path, body=None, content_type=None):
+        headers = {"Accept": "application/json", "Authorization": f"token {self.token}"}
+        if content_type:
+            headers["Content-Type"] = content_type
+        request = urllib.request.Request(
+            f"{self.base}{path}", data=body, headers=headers, method=method
+        )
+        try:
+            with self.opener.open(request, timeout=30) as response:
+                content = response.read()
+                return response.status, json.loads(content) if content else None
+        except urllib.error.HTTPError as error:
+            if error.code == 404:
+                return 404, None
+            raise RuntimeError(f"Forgejo API returned HTTP {error.code}") from error
+
+    def json(self, method, path, value):
+        return self.request(method, path, json.dumps(value).encode(), "application/json")
+
+    def upload(self, release_id, path):
+        boundary = f"kostoryteller-{secrets.token_hex(16)}"
+        body = (
+            (f"--{boundary}\r\nContent-Disposition: form-data; name=\"attachment\"; filename=\"{path.name}\"\r\nContent-Type: {mimetypes.guess_type(path.name)[0] or 'application/octet-stream'}\r\n\r\n").encode()
+            + path.read_bytes()
+            + f"\r\n--{boundary}--\r\n".encode()
+        )
+        name = urllib.parse.quote(path.name, safe="")
+        return self.request(
+            "POST",
+            f"/releases/{release_id}/assets?name={name}",
+            body,
+            f"multipart/form-data; boundary={boundary}",
+        )
+
+
+def publish(tag, directory):
+    match = TAG.fullmatch(tag)
+    if not match:
+        raise ValueError("tag must match mobile-v<upstream-semver>-ko.<sequence>")
+    version = f"{match.group(1)}-ko.{match.group(5)}"
+    names = [
+        f"kostoryteller-{version}.apk",
+        f"kostoryteller-{version}.apk.sha256",
+        f"kostoryteller-{version}-tested-set.json",
+        f"kostoryteller-{version}-release-notes.md",
+    ]
+    paths = [directory / name for name in names]
+    if any(not path.is_file() or path.stat().st_size == 0 for path in paths):
+        raise ValueError("all mobile release assets are required")
+    manifest = json.loads(paths[2].read_text())
+    revision = manifest.get("sourceRevision", "")
+    if (
+        manifest.get("component") != "mobile"
+        or manifest.get("tag") != tag
+        or not re.fullmatch(r"[a-f0-9]{40}", revision)
+    ):
+        raise ValueError("tested-set manifest does not match the mobile tag")
+
+    forgejo = Forgejo()
+    status, _ = forgejo.request("GET", f"/releases/tags/{urllib.parse.quote(tag)}")
+    if status != 404:
+        raise ValueError(f"release already exists for {tag}")
+    _, release = forgejo.json(
+        "POST",
+        "/releases",
+        {
+            "tag_name": tag,
+            "target_commitish": revision,
+            "name": f"KOStoryteller mobile {version}",
+            "body": paths[3].read_text(),
+            "draft": True,
+            "prerelease": False,
+        },
+    )
+    release_id = release["id"]
+    for path in paths:
+        forgejo.upload(release_id, path)
+    _, uploaded = forgejo.request("GET", f"/releases/{release_id}/assets")
+    expected = {path.name: path.stat().st_size for path in paths}
+    if (
+        {asset["name"]: asset["size"] for asset in uploaded} != expected
+        or len(uploaded) != len(paths)
+    ):
+        raise RuntimeError("uploaded mobile release assets do not match local assets")
+    _, finalized = forgejo.json("PATCH", f"/releases/{release_id}", {"draft": False})
+    if finalized.get("draft") is not False:
+        raise RuntimeError("Forgejo did not finalize the mobile release")
+
+
+def main():
+    if len(sys.argv) != 3:
+        return 64
+    try:
+        publish(sys.argv[1], Path(sys.argv[2]))
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError, json.JSONDecodeError) as error:
+        print(error, file=sys.stderr)
+        return 65
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

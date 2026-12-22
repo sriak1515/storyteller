@@ -10,6 +10,7 @@ import { Fragment } from "react"
 import { View } from "react-native"
 import { ScrollView } from "react-native-gesture-handler"
 
+import { KoreaderReceiverSettings } from "@/components/KoreaderReceiverSettings"
 import { LoadingView } from "@/components/LoadingView"
 import { LoginButton } from "@/components/LoginButton"
 import { MiniPlayerWidget } from "@/components/MiniPlayerWidget"
@@ -93,6 +94,7 @@ export default function Settings() {
             </Button>
           </Link>
         </View>
+        <KoreaderReceiverSettings />
         <View className="mt-8">
           <Text variant="h2">Automatic Rewind</Text>
           <Text variant="p" className="text-sm">

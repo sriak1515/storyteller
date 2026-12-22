@@ -11,6 +11,65 @@ import {
   type StorytellerTrack,
 } from "./Readium.types"
 
+export type KoreaderSyncStatus = {
+  phase:
+    | "idle"
+    | "sending"
+    | "scheduled-retry"
+    | "success"
+    | "receiver-error"
+    | "timeout"
+    | "network-error"
+    | "session-paused"
+    | "wrong-book-blocked"
+  retryScheduled: boolean
+  bookUuid?: UUID
+  receiverBookId?: string
+  streamId?: string
+  sequence?: number
+  httpStatus?: number
+  diagnostic?: string
+}
+
+export type NativeKoreaderSyncConfiguration = {
+  bookUuid: UUID
+  enabled: boolean
+  receiverBaseUrl: string
+  receiverInstanceId: string
+  receiverBookId: string
+}
+
+export type KoreaderBenchmarkEvidence = {
+  schemaVersion: 1
+  scenario: string
+  streamId: string
+  sequence: number
+  clipDurationMs: number
+  playbackRate: number
+  mediaDurationMs: number
+  wallDurationMs: number
+  wallFloorEligible: boolean
+  preempted: boolean
+  device: {
+    deviceId: string
+    model: string
+    osVersion: string
+    buildId: string
+  }
+  result: string
+  timing: {
+    expectedBoundaryElapsedMs: number
+    wallLeadMs: number | null
+    mediaLeadMs: number | null
+    callbackDriftWallMs: number | null
+    callbackElapsedMs: number
+    offerElapsedMs: number
+    transportStartElapsedMs: number | null
+    transportCompleteElapsedMs: number | null
+    replacedBySequence: number | null
+  }
+}
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type EventsMap = Record<string, (...args: any[]) => void>
 
@@ -24,6 +83,7 @@ interface ReadiumEvents extends EventsMap {
     position: number
     index: number
   }): void
+  koreaderSyncStatusChanged(status: KoreaderSyncStatus): void
 }
 
 declare class ReadiumModule extends NativeModule<ReadiumEvents> {
@@ -83,6 +143,24 @@ declare class ReadiumModule extends NativeModule<ReadiumEvents> {
   setSleepTimer(deadline: number | null): Promise<void>
   getIsPlaying(): Promise<boolean>
   getCurrentClip(): Promise<ReadiumClip | null>
+  setKoreaderSyncConfiguration(
+    bookUuid: UUID,
+    enabled: boolean,
+    receiverBaseUrl: string,
+    receiverInstanceId: string,
+    receiverBookId: string,
+  ): Promise<void>
+  removeKoreaderSyncConfiguration(bookUuid: UUID): Promise<void>
+  replaceAllKoreaderSyncConfigurations(
+    configurations: NativeKoreaderSyncConfiguration[],
+  ): Promise<void>
+  getKoreaderSyncStatus(): Promise<KoreaderSyncStatus>
+  retryKoreaderSync(): Promise<void>
+  setKoreaderBenchmarkDiagnostics(
+    enabled: boolean,
+    scenario: string,
+  ): Promise<void>
+  getKoreaderBenchmarkEvidence(): Promise<KoreaderBenchmarkEvidence[]>
 }
 
 // It loads the native module object from the JSI or falls back to

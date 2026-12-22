@@ -3,7 +3,9 @@ import * as FileSystem from "expo-file-system/legacy"
 import { activateKeepAwakeAsync, deactivateKeepAwake } from "expo-keep-awake"
 import * as SecureStore from "expo-secure-store"
 import { sql } from "kysely"
+import { Platform } from "react-native"
 
+import { updateBookPreference } from "@/database/bookPreferences"
 import { getBook } from "@/database/books"
 import { db, rawDb } from "@/database/db"
 import { getServer } from "@/database/servers"
@@ -20,6 +22,7 @@ import type {
   ReadiumClip,
   ReadiumLocator,
 } from "@/modules/readium/src/Readium.types"
+import { invalidateKoreaderSyncMatch } from "@/store/koreaderSync/config"
 import { localApi } from "@/store/localApi"
 import {
   getLocalBookArchiveUrl,
@@ -273,6 +276,19 @@ startAppListening({
         })
         .where("bookUuid", "=", bookUuid)
         .execute()
+
+      if (format === "readaloud") {
+        await invalidateKoreaderSyncMatch(
+          updateBookPreference,
+          {
+            remove: (uuid) =>
+              Platform.OS === "android"
+                ? Storyteller.removeKoreaderSyncConfiguration(uuid)
+                : Promise.resolve(),
+          },
+          bookUuid,
+        )
+      }
 
       await rawDb.flushPendingReactiveQueries()
 

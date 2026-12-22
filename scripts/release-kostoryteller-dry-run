@@ -1,0 +1,82 @@
+#!/bin/sh
+set -eu
+
+if [ "$#" -ne 3 ]; then
+    echo "usage: $0 <mobile-tag> <kostoryteller-checkout> <output-directory>" >&2
+    exit 64
+fi
+
+tag=$1
+kostoryteller=$2
+output=$3
+: "${NODE_OPTIONS:=--max-old-space-size=1536}"
+: "${GRADLE_OPTS:=-Dorg.gradle.jvmargs=-Xmx2048m -XX:MaxMetaspaceSize=768m -Dkotlin.daemon.jvm.options=-Xmx768m}"
+export NODE_OPTIONS GRADLE_OPTS
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+case "$output" in
+    /*) ;;
+    *) output="$PWD/$output" ;;
+esac
+if [ -e "$output" ]; then
+    echo "output already exists: $output" >&2
+    exit 65
+fi
+for name in \
+    KOSTORYTELLER_KEYSTORE_FILE \
+    KOSTORYTELLER_STORE_PASSWORD_FILE \
+    KOSTORYTELLER_KEY_ALIAS_FILE \
+    KOSTORYTELLER_KEY_PASSWORD_FILE
+do
+    value=$(printenv "$name" || true)
+    if [ -z "$value" ] || [ ! -s "$value" ]; then
+        echo "$name must name a non-empty file" >&2
+        exit 65
+    fi
+done
+
+temporary=$(mktemp -d)
+cleanup() {
+    rm -rf -- "$temporary"
+}
+trap cleanup EXIT HUP INT TERM
+signing="$temporary/signing"
+assets="$temporary/assets"
+mkdir -m 700 -- "$signing" "$assets"
+cp -- "$KOSTORYTELLER_KEYSTORE_FILE" "$signing/release.jks"
+cp -- "$KOSTORYTELLER_STORE_PASSWORD_FILE" "$signing/store-password"
+cp -- "$KOSTORYTELLER_KEY_ALIAS_FILE" "$signing/key-alias"
+cp -- "$KOSTORYTELLER_KEY_PASSWORD_FILE" "$signing/key-password"
+chmod 600 "$signing"/*
+export KOSTORYTELLER_KEYSTORE_FILE="$signing/release.jks"
+export KOSTORYTELLER_STORE_PASSWORD_FILE="$signing/store-password"
+export KOSTORYTELLER_KEY_ALIAS_FILE="$signing/key-alias"
+export KOSTORYTELLER_KEY_PASSWORD_FILE="$signing/key-password"
+
+cd "$root"
+release_revision=${STORYTELLER_RELEASE_REVISION:-}
+release_tag=${STORYTELLER_RELEASE_TAG:-}
+unset STORYTELLER_RELEASE_REVISION STORYTELLER_RELEASE_TAG
+scripts/verify-kostoryteller-in-container
+if [ -n "$release_revision" ] || [ -n "$release_tag" ]; then
+    export STORYTELLER_RELEASE_REVISION="$release_revision"
+    export STORYTELLER_RELEASE_TAG="$release_tag"
+fi
+APP_VARIANT=kostoryteller yarn workspace @storyteller-platform/mobile \
+    expo prebuild --clean --platform android --no-install
+android="$root/applications/mobile/android"
+(cd "$android" && ./gradlew :app:assembleRelease --no-daemon --max-workers=1 \
+    -PreactNativeArchitectures=arm64-v8a)
+
+version=${tag#mobile-v}
+apk="$assets/kostoryteller-$version.apk"
+cp -- "$android/app/build/outputs/apk/release/app-release.apk" "$apk"
+if [ -n "${ANDROID_HOME:-}" ]; then
+    export AAPT2=${AAPT2:-"$ANDROID_HOME/build-tools/36.0.0/aapt2"}
+    export APKSIGNER=${APKSIGNER:-"$ANDROID_HOME/build-tools/36.0.0/apksigner"}
+fi
+scripts/validate-kostoryteller-release \
+    "$tag" "$android" "$apk" "${KOSTORYTELLER_PREVIOUS_VERSION_CODE:-0}"
+scripts/generate-kostoryteller-release "$tag" "$apk" "$kostoryteller" "$assets"
+mv -- "$assets" "$output"
+trap - EXIT HUP INT TERM
+rm -rf -- "$temporary"

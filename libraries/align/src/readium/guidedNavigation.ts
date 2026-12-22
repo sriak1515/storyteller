@@ -1,3 +1,5 @@
+/// <reference path="../types/smil-clockvalue.d.ts" />
+
 import {
   GuidedNavigationDocument,
   GuidedNavigationObject,

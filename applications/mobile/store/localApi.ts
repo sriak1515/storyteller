@@ -2,6 +2,7 @@ import { createApi } from "@reduxjs/toolkit/query/react"
 import deepmerge from "deepmerge"
 import * as SecureStore from "expo-secure-store"
 import { current } from "immer"
+import { Platform } from "react-native"
 
 import { type HighlightTint } from "@/colors"
 import {
@@ -64,12 +65,19 @@ import {
 import { type Status, getStatus, getStatuses } from "@/database/statuses"
 import { type Tag, getTag } from "@/database/tags"
 import { deepEquals } from "@/deepEquals"
+import { Storyteller } from "@/modules/readium"
 import {
   type ReadiumClip,
   type ReadiumLocator,
 } from "@/modules/readium/src/Readium.types"
 import { type UUID } from "@/uuid"
 
+import {
+  invalidateKoreaderSyncMatch,
+  persistKoreaderSyncConfiguration,
+} from "./koreaderSync/config"
+import { reconcileNativeKoreaderSyncConfigurations } from "./koreaderSync/native"
+import { activateKoreaderReceiver as activateReceiver } from "./koreaderSync/receiver"
 import { deleteLocalBookFiles } from "./persistence/files"
 
 export const localApi = createApi({
@@ -203,6 +211,18 @@ export const localApi = createApi({
       { bookUuid: UUID; format: "ebook" | "audiobook" | "readaloud" }
     >({
       async queryFn({ bookUuid, format }) {
+        if (format === "readaloud") {
+          await invalidateKoreaderSyncMatch(
+            updateBookPreference,
+            {
+              remove: (uuid) =>
+                Platform.OS === "android"
+                  ? Storyteller.removeKoreaderSyncConfiguration(uuid)
+                  : Promise.resolve(),
+            },
+            bookUuid,
+          )
+        }
         await addBookToDownloadQueue(bookUuid, format)
 
         return { data: null }
@@ -216,6 +236,18 @@ export const localApi = createApi({
       async queryFn({ bookUuid, format }) {
         await removeBookDownloads(bookUuid, format)
         await deleteLocalBookFiles(bookUuid, format)
+        if (format === "readaloud") {
+          await invalidateKoreaderSyncMatch(
+            updateBookPreference,
+            {
+              remove: (uuid) =>
+                Platform.OS === "android"
+                  ? Storyteller.removeKoreaderSyncConfiguration(uuid)
+                  : Promise.resolve(),
+            },
+            bookUuid,
+          )
+        }
         return { data: null }
       },
       invalidatesTags: ["Books"],
@@ -236,6 +268,20 @@ export const localApi = createApi({
         }
 
         await deleteLocalBookFiles(bookUuid, format)
+        if (!deleteRecord && (format === undefined || format === "readaloud")) {
+          await invalidateKoreaderSyncMatch(
+            updateBookPreference,
+            {
+              remove: (uuid) =>
+                Platform.OS === "android"
+                  ? Storyteller.removeKoreaderSyncConfiguration(uuid)
+                  : Promise.resolve(),
+            },
+            bookUuid,
+          )
+        } else if (deleteRecord && Platform.OS === "android") {
+          await Storyteller.removeKoreaderSyncConfiguration(bookUuid)
+        }
 
         return { data: null }
       },
@@ -255,7 +301,33 @@ export const localApi = createApi({
       }
     >({
       async queryFn({ bookUuid, name, value }) {
-        await updateBookPreference(bookUuid, name, value)
+        if (name === "koreaderSync") {
+          const activeReceiver = (await getPreferences()).koreaderSyncReceiver
+          await persistKoreaderSyncConfiguration(
+            updateBookPreference,
+            {
+              set: (uuid, configuration) =>
+                Platform.OS === "android"
+                  ? Storyteller.setKoreaderSyncConfiguration(
+                      uuid,
+                      configuration.enabled,
+                      configuration.receiverBaseUrl,
+                      configuration.receiverInstanceId,
+                      configuration.receiverBookId,
+                    )
+                  : Promise.resolve(),
+              remove: (uuid) =>
+                Platform.OS === "android"
+                  ? Storyteller.removeKoreaderSyncConfiguration(uuid)
+                  : Promise.resolve(),
+            },
+            bookUuid,
+            value as NonNullable<BookPreferences["koreaderSync"]>,
+            activeReceiver,
+          )
+        } else {
+          await updateBookPreference(bookUuid, name, value)
+        }
         return { data: null }
       },
       async onQueryStarted(
@@ -289,6 +361,7 @@ export const localApi = createApi({
         const preferences = await getPreferences()
         return { data: preferences }
       },
+      providesTags: ["Preferences"],
     }),
     updateGlobalPreference: build.mutation<
       null,
@@ -320,6 +393,48 @@ export const localApi = createApi({
           patch.undo()
         }
       },
+    }),
+    activateKoreaderReceiver: build.mutation<
+      { replaced: boolean },
+      { draft: string }
+    >({
+      async queryFn({ draft }) {
+        try {
+          const current = (await getPreferences()).koreaderSyncReceiver
+          const reconcile = async (
+            receiver: Preferences["koreaderSyncReceiver"],
+          ) =>
+            reconcileNativeKoreaderSyncConfigurations({
+              books: await getBooks(),
+              receiver,
+              loadPreferences: getBookPreferences,
+              savePreferences: (bookUuid, value) =>
+                updateBookPreference(bookUuid, "koreaderSync", value),
+              replaceAll: (configurations) =>
+                Platform.OS === "android"
+                  ? Storyteller.replaceAllKoreaderSyncConfigurations(
+                      configurations,
+                    )
+                  : Promise.resolve(),
+            })
+          const result = await activateReceiver(
+            draft,
+            current,
+            (receiver) => updatePreference("koreaderSyncReceiver", receiver),
+            reconcile,
+          )
+          return { data: { replaced: result.replaced } }
+        } catch (error) {
+          return {
+            error: {
+              status: "CUSTOM_ERROR",
+              error:
+                error instanceof Error ? error.message : "Verification failed.",
+            },
+          }
+        }
+      },
+      invalidatesTags: ["Preferences", "BookPreferences"],
     }),
     setBookPreferencesAsDefaults: build.mutation<null, { bookUuid: UUID }>({
       async queryFn({ bookUuid }) {
@@ -568,6 +683,7 @@ export const localApi = createApi({
 })
 
 export const {
+  useActivateKoreaderReceiverMutation,
   useCancelDownloadMutation,
   useCreateBookmarkMutation,
   useCreateHighlightMutation,
@@ -579,6 +695,7 @@ export const {
   useDownloadBookMutation,
   useGetBookBookmarksQuery,
   useGetBookHighlightsQuery,
+  useGetBookOverlayClipsQuery,
   useGetBookPositionsQuery,
   useGetBookQuery,
   useGetBookPreferencesQuery,

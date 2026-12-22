@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+TAG = re.compile(
+    r"^mobile-v((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))-ko\.([1-9][0-9]*)$"
+)
+PACKAGE = "io.raph.kostoryteller"
+
+
+def git(root: Path, *arguments: str) -> str:
+    return subprocess.check_output(
+        ["git", "-C", root, *arguments], text=True, stderr=subprocess.DEVNULL
+    ).strip()
+
+
+def validate(tag: str, android: Path, apk: Path, previous_version_code: int) -> None:
+    match = TAG.fullmatch(tag)
+    if not match:
+        raise ValueError("tag must match mobile-v<upstream-semver>-ko.<sequence>")
+    root = Path(__file__).resolve().parent.parent
+    revision = os.environ.get("STORYTELLER_RELEASE_REVISION", "")
+    workflow_tag = os.environ.get("STORYTELLER_RELEASE_TAG", "")
+    if revision or workflow_tag:
+        if not re.fullmatch(r"[a-f0-9]{40}", revision) or workflow_tag != tag:
+            raise ValueError("workflow revision and tag are invalid")
+    else:
+        revision = git(root, "rev-parse", "HEAD")
+        if (
+            git(root, "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}")
+            != revision
+        ):
+            raise ValueError("mobile tag must resolve to HEAD")
+
+    mobile = root / "applications/mobile"
+    release = json.loads((mobile / "kostoryteller-release.json").read_text())
+    package = json.loads((mobile / "package.json").read_text())
+    expected_version = f"{match.group(1)}-ko.{match.group(5)}"
+    if (
+        release.get("schemaVersion") != 1
+        or release.get("upstreamVersion") != match.group(1)
+        or release.get("downstreamSequence") != int(match.group(5))
+        or release.get("versionName") != expected_version
+        or package.get("version") != match.group(1)
+        or not isinstance(release.get("versionCode"), int)
+        or release["versionCode"] <= previous_version_code
+        or not re.fullmatch(
+            r"(?:[A-F0-9]{2}:){31}[A-F0-9]{2}",
+            release.get("signingCertificateSha256", ""),
+        )
+    ):
+        raise ValueError("mobile tag, package, and release metadata do not agree")
+
+    gradle = (android / "app/build.gradle").read_text(encoding="utf-8")
+    manifest = android / "app/src/main/AndroidManifest.xml"
+    expected_gradle = [
+        rf"namespace\s+['\"]{re.escape(PACKAGE)}['\"]",
+        rf"applicationId\s+['\"]{re.escape(PACKAGE)}['\"]",
+        rf"versionName\s+['\"]{re.escape(expected_version)}['\"]",
+        rf"versionCode\s+{release['versionCode']}(?:\s|$)",
+    ]
+    if not manifest.is_file() or any(
+        not re.search(pattern, gradle, re.MULTILINE) for pattern in expected_gradle
+    ):
+        raise ValueError("generated Android project does not match release metadata")
+    if not apk.is_file() or apk.stat().st_size == 0:
+        raise ValueError("a non-empty final APK is required")
+
+    aapt2 = os.environ.get("AAPT2", "aapt2")
+    badging = subprocess.check_output(
+        [aapt2, "dump", "badging", apk], text=True, stderr=subprocess.STDOUT
+    )
+    expected_badging = (
+        f"package: name='{PACKAGE}' versionCode='{release['versionCode']}' "
+        f"versionName='{expected_version}'"
+    )
+    if expected_badging not in badging:
+        raise ValueError("final APK identity or version does not match release metadata")
+
+    apksigner = os.environ.get("APKSIGNER", "apksigner")
+    signing = subprocess.check_output(
+        [apksigner, "verify", "--verbose", "--print-certs", apk],
+        text=True,
+        stderr=subprocess.STDOUT,
+    )
+    expected_fingerprint = release["signingCertificateSha256"].replace(":", "").lower()
+    fingerprint = re.search(
+        r"^Signer #1 certificate SHA-256 digest: ([a-f0-9]{64})$",
+        signing,
+        re.MULTILINE,
+    )
+    if (
+        "Verifies\n" not in signing
+        or "Number of signers: 1" not in signing
+        or "CN=Android Debug" in signing
+        or not fingerprint
+        or fingerprint.group(1) != expected_fingerprint
+    ):
+        raise ValueError("final APK signing identity does not match release metadata")
+
+
+def main() -> int:
+    if len(sys.argv) not in {4, 5}:
+        print(
+            f"usage: {sys.argv[0]} <mobile-tag> <android-directory> <apk> [previous-version-code]",
+            file=sys.stderr,
+        )
+        return 64
+    try:
+        previous_version_code = int(sys.argv[4]) if len(sys.argv) == 5 else 0
+        validate(
+            sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]), previous_version_code
+        )
+    except (
+        OSError,
+        subprocess.CalledProcessError,
+        TypeError,
+        ValueError,
+        json.JSONDecodeError,
+    ) as error:
+        print(error, file=sys.stderr)
+        return 65
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

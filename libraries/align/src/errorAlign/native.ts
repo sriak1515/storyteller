@@ -1,3 +1,5 @@
+/// <reference path="../types/node-gyp-build.d.ts" />
+
 import { resolve } from "node:path"
 
 import requireBinding from "node-gyp-build"

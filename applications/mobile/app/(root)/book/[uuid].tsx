@@ -14,6 +14,7 @@ import { RefreshControl, ScrollView, View } from "react-native"
 import { BackButton } from "@/components/BackButton"
 import BookDescription from "@/components/BookDescription"
 import { BookThumbnailImage } from "@/components/BookThumbnail"
+import { KoreaderSyncBookCard } from "@/components/KoreaderSyncBookCard"
 import { LoadingView } from "@/components/LoadingView"
 import { MiniPlayerWidget } from "@/components/MiniPlayerWidget"
 import { Group } from "@/components/ui/Group"
@@ -529,6 +530,9 @@ export default function BookDetailsScreen() {
               textColor={foreground}
               dom={{ matchContents: true }}
             />
+            {book.readaloud?.downloadStatus === "DOWNLOADED" && (
+              <KoreaderSyncBookCard book={book} />
+            )}
           </View>
         </Stack>
         {/* Spacer for the miniplayer */}

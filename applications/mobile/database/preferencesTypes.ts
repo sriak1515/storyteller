@@ -61,6 +61,7 @@ export const defaultPreferences: Preferences = {
     enabled: true,
   },
   logLevel: "info",
+  koreaderSyncReceiver: null,
 }
 
 export type ColorTheme = {
@@ -102,6 +103,18 @@ type AutomaticRewindPreferences = {
 
 export type ReadaloudDecoratorStyle = "highlight" | "underline"
 
+export type KoreaderSyncReceiverPreference = {
+  baseUrl: string
+  receiverInstanceId: string
+}
+
+export type KoreaderSyncPreferences = {
+  enabled: boolean
+  matchedReceiverInstanceId: string | null
+  receiverBookId: string | null
+  matchMethod: "automatic" | "confirmed" | null
+}
+
 export interface BookPreferences {
   typography?: Partial<TypographyPreferences>
   layout?: Partial<LayoutPreferences>
@@ -112,6 +125,7 @@ export interface BookPreferences {
     mode: "audio" | "text"
     scope: "chapter" | "book"
   }
+  koreaderSync?: KoreaderSyncPreferences
 }
 
 export type CustomFont = {
@@ -139,4 +153,5 @@ export interface Preferences {
   automaticRewind: AutomaticRewindPreferences
   logLevel: "debug" | "info" | "error"
   floatingToolbar: boolean
+  koreaderSyncReceiver: KoreaderSyncReceiverPreference | null
 }
