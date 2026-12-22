@@ -31,8 +31,9 @@ runs:
         done
         df -h "$PWD"
         # sdkmanager can close stdin before yes completes. Check sdkmanager's status.
-        (set +o pipefail; yes | sdkmanager --licenses >/dev/null)
-        sdkmanager 'build-tools;36.0.0' 'build-tools;35.0.0' 'cmake;3.22.1' \
+        sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+        (set +o pipefail; yes | "$sdkmanager" --licenses >/dev/null)
+        "$sdkmanager" 'build-tools;36.0.0' 'build-tools;35.0.0' 'cmake;3.22.1' \
           'ndk;27.1.12297006' 'ndk;27.0.12077973' 'platform-tools' \
           'platforms;android-35' 'platforms;android-36'
 
