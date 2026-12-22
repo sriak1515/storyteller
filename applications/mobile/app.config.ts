@@ -1,20 +1,28 @@
 import { type ConfigContext, type ExpoConfig } from "expo/config"
 import "tsx/cjs"
 
+import releaseInfo from "./kostoryteller-release.json"
 import packageInfo from "./package.json"
 
-const IS_DEV = process.env["APP_VARIANT"] === "development"
-
 export default ({ config }: ConfigContext): ExpoConfig => {
+  const IS_DEV = process.env["APP_VARIANT"] === "development"
+  const IS_KOSTORYTELLER = process.env["APP_VARIANT"] === "kostoryteller"
+
   return {
     ...config,
-    owner: "storyteller-platform",
-    name: IS_DEV ? "Storyteller (dev)" : "Storyteller",
-    slug: "storyteller",
-    version: packageInfo.version,
+    ...(!IS_KOSTORYTELLER ? { owner: "storyteller-platform" } : {}),
+    name: IS_KOSTORYTELLER
+      ? "KOStoryteller"
+      : IS_DEV
+        ? "Storyteller (dev)"
+        : "Storyteller",
+    slug: IS_KOSTORYTELLER ? "kostoryteller" : "storyteller",
+    version: IS_KOSTORYTELLER ? releaseInfo.versionName : packageInfo.version,
     icon: "./assets/Storyteller_Logo.png",
     userInterfaceStyle: "automatic",
-    scheme: "storyteller",
+    scheme: IS_KOSTORYTELLER
+      ? ["storyteller", "io.raph.kostoryteller"]
+      : "storyteller",
     experiments: {
       reactCompiler: true,
     },
@@ -136,10 +144,13 @@ export default ({ config }: ConfigContext): ExpoConfig => {
         },
       ],
       ["./plugins/withNoParcelSizeCrashes.ts"],
+      ...(IS_KOSTORYTELLER
+        ? [["./plugins/withKostorytellerSigning.ts"] as [string]]
+        : []),
       // NOTE: Sentry is _only_ enabled for debug builds used to track down
       // specific crash errors. It is _not_ included in the public Storyteller
       // releases (either in the app stores or on GitLab's release page).
-      ...(process.env["ENABLE_SENTRY"]
+      ...(!IS_KOSTORYTELLER && process.env["ENABLE_SENTRY"]
         ? [
             [
               "@sentry/react-native/expo",
@@ -158,9 +169,11 @@ export default ({ config }: ConfigContext): ExpoConfig => {
     assetBundlePatterns: ["**/*"],
     ios: {
       supportsTablet: true,
-      bundleIdentifier: IS_DEV
-        ? "dev.smoores.Storyteller.dev"
-        : "dev.smoores.Storyteller",
+      bundleIdentifier: IS_KOSTORYTELLER
+        ? "io.raph.kostoryteller"
+        : IS_DEV
+          ? "dev.smoores.Storyteller.dev"
+          : "dev.smoores.Storyteller",
       config: {
         usesNonExemptEncryption: false,
       },
@@ -184,13 +197,16 @@ export default ({ config }: ConfigContext): ExpoConfig => {
       },
     },
     android: {
-      package: IS_DEV
-        ? "dev.smoores.Storyteller.dev"
-        : "dev.smoores.Storyteller",
+      package: IS_KOSTORYTELLER
+        ? "io.raph.kostoryteller"
+        : IS_DEV
+          ? "dev.smoores.Storyteller.dev"
+          : "dev.smoores.Storyteller",
       adaptiveIcon: {
         foregroundImage: "./assets/Storyteller_Logo.png",
-        backgroundColor: "#ffffff",
+        backgroundColor: IS_KOSTORYTELLER ? "#173f3f" : "#ffffff",
       },
+      ...(IS_KOSTORYTELLER ? { versionCode: releaseInfo.versionCode } : {}),
       permissions: [
         "android.permission.FOREGROUND_SERVICE",
         "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
@@ -230,10 +246,14 @@ export default ({ config }: ConfigContext): ExpoConfig => {
         },
       ],
     },
-    extra: {
-      eas: {
-        projectId: "3cc95011-19af-4637-a666-e1bec160c0f8",
-      },
-    },
+    ...(!IS_KOSTORYTELLER
+      ? {
+          extra: {
+            eas: {
+              projectId: "3cc95011-19af-4637-a666-e1bec160c0f8",
+            },
+          },
+        }
+      : {}),
   }
 }

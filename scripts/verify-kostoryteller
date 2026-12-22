@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$root"
+
+image="storyteller-kostoryteller-verify:${STORYTELLER_VERIFY_IMAGE_TAG:-local}"
+docker build --file .forgejo/Dockerfile.verify --tag "$image" .
+docker run --rm \
+    --memory 6g \
+    --memory-swap 8g \
+    --cpus 2 \
+    --pids-limit 1024 \
+    --env NODE_OPTIONS=--max-old-space-size=1536 \
+    --env 'GRADLE_OPTS=-Dorg.gradle.jvmargs=-Xmx2048m -XX:MaxMetaspaceSize=768m -Dkotlin.daemon.jvm.options=-Xmx768m' \
+    "$image"

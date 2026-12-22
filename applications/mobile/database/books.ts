@@ -115,8 +115,9 @@ export async function createBook(
           bookUuid: book.uuid,
           creatorUuid: creator.uuid,
           role:
-            relations.creators?.find((c) => c.name === creator.name)?.role ??
-            "aut",
+            relations.creators?.find((c) => c.name === creator.name)?.[
+              "role"
+            ] ?? "aut",
         })),
       )
       .execute()

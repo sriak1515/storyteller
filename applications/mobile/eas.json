@@ -46,6 +46,16 @@
         "EXPO_PUBLIC_ENABLE_SENTRY": "true"
       }
     },
+    "kostoryteller": {
+      "android": {
+        "config": "android-build.yml",
+        "resourceClass": "large"
+      },
+      "distribution": "internal",
+      "env": {
+        "APP_VARIANT": "kostoryteller"
+      }
+    },
     "production": {
       "autoIncrement": true,
       "android": {

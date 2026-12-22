@@ -1,0 +1,126 @@
+name: Release KOStoryteller
+
+on:
+  push:
+    tags: ['mobile-v*-ko.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-kostoryteller
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.event_name == 'push' || github.ref == 'refs/heads/kostoryteller'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    outputs:
+      tag: ${{ steps.source.outputs.tag }}
+      revision: ${{ steps.source.outputs.revision }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify release source
+        id: source
+        shell: bash
+        run: |
+          revision=$(git rev-parse HEAD)
+          git merge-base --is-ancestor "$revision" refs/remotes/origin/kostoryteller
+          version=$(jq -er '.versionName' applications/mobile/kostoryteller-release.json)
+          tag="mobile-v$version"
+          if [[ ! "$tag" =~ ^mobile-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-ko\.[1-9][0-9]*$ ]]; then
+            echo 'Invalid mobile release version' >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" != "refs/tags/$tag" ]]; then
+            echo 'Release tag must match the tracked version' >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/setup-kostoryteller
+        with:
+          android: 'true'
+      - run: scripts/verify-kostoryteller-in-container
+
+  sign:
+    needs: prepare
+    environment: mobile-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.prepare.outputs.revision }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-kostoryteller
+        with:
+          android: 'true'
+      - name: Build and inspect the signed APK
+        env:
+          MOBILE_KEYSTORE_BASE64: ${{ secrets.MOBILE_KEYSTORE_BASE64 }}
+          MOBILE_KEYSTORE_PASSWORD: ${{ secrets.MOBILE_KEYSTORE_PASSWORD }}
+          MOBILE_KEY_ALIAS: ${{ secrets.MOBILE_KEY_ALIAS }}
+          MOBILE_KEY_PASSWORD: ${{ secrets.MOBILE_KEY_PASSWORD }}
+          STORYTELLER_RELEASE_REVISION: ${{ needs.prepare.outputs.revision }}
+          STORYTELLER_RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          KOSTORYTELLER_PREVIOUS_VERSION_CODE: ${{ vars.MOBILE_PREVIOUS_VERSION_CODE }}
+          INTEGRATION_RECORD: ${{ secrets.MOBILE_INTEGRATION_RECORD }}
+        run: |
+          if [[ ! "$KOSTORYTELLER_PREVIOUS_VERSION_CODE" =~ ^[1-9][0-9]*$ ]]; then
+            echo 'Set MOBILE_PREVIOUS_VERSION_CODE to the highest distributed version code' >&2
+            exit 1
+          fi
+          : "${INTEGRATION_RECORD:?Set MOBILE_INTEGRATION_RECORD from the successful integration run}"
+          record=$(mktemp)
+          trap 'rm -f -- "$record"' EXIT
+          printf '%s\n' "$INTEGRATION_RECORD" > "$record"
+          unset INTEGRATION_RECORD
+          mkdir -p artifacts
+          scripts/with-kostoryteller-signing scripts/release-kostoryteller-dry-run \
+            "$STORYTELLER_RELEASE_TAG" "$record" artifacts/mobile-release
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mobile-release-${{ needs.prepare.outputs.tag }}
+          path: artifacts/mobile-release
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    if: github.event_name == 'push'
+    needs: [prepare, sign]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: mobile-release-${{ needs.prepare.outputs.tag }}
+      - name: Publish checked assets to the existing tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          REVISION: ${{ needs.prepare.outputs.revision }}
+        shell: bash
+        run: |
+          : "${TAG:?Missing release tag}"
+          : "${REVISION:?Missing release revision}"
+          refs=$(git ls-remote "$GITHUB_SERVER_URL/$GH_REPO.git" "refs/tags/$TAG" "refs/tags/$TAG^{}")
+          actual=$(printf '%s\n' "$refs" | tail -n 1 | cut -f1)
+          [[ "$actual" == "$REVISION" ]]
+          version=${TAG#mobile-v}
+          apk="kostoryteller-$version.apk"
+          manifest="kostoryteller-$version-tested-set.json"
+          notes="kostoryteller-$version-release-notes.md"
+          sha256sum --check "$apk.sha256"
+          jq -e --arg revision "$REVISION" --arg tag "$TAG" \
+            '.sourceRevision == $revision and .tag == $tag' "$manifest" >/dev/null
+          gh release create "$TAG" "$apk" "$apk.sha256" "$manifest" "$notes" \
+            --verify-tag --title "KOStoryteller $version" --notes-file "$notes"

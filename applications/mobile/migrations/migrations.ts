@@ -45,6 +45,10 @@ import {
   down as addReadaloudDecoratorStylePreferencesDown,
   up as addReadaloudDecoratorStylePreferencesUp,
 } from "./1782777600001_add_readaloud_decorator_style_preferences"
+import {
+  down as addKoreaderSyncReceiverDown,
+  up as addKoreaderSyncReceiverUp,
+} from "./1787529600000_add_koreader_sync_receiver"
 
 export const migrations = {
   "1757893743063_init": {
@@ -96,5 +100,9 @@ export const migrations = {
   "1782777600001_add_readaloud_decorator_style_preferences": {
     up: addReadaloudDecoratorStylePreferencesUp,
     down: addReadaloudDecoratorStylePreferencesDown,
+  },
+  "1787529600000_add_koreader_sync_receiver": {
+    up: addKoreaderSyncReceiverUp,
+    down: addKoreaderSyncReceiverDown,
   },
 }

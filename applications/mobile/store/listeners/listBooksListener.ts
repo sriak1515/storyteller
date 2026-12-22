@@ -1,6 +1,7 @@
 import { Directory, File } from "expo-file-system"
 import { Image } from "expo-image"
 import * as SecureStore from "expo-secure-store"
+import { Platform } from "react-native"
 
 import { type BookWithRelations as ServerBook } from "@storyteller-platform/web/src/database/books"
 
@@ -25,6 +26,7 @@ import {
 } from "@/database/servers"
 import { deepEquals } from "@/deepEquals"
 import { logger } from "@/logger"
+import { Storyteller } from "@/modules/readium"
 import { localApi } from "@/store/localApi"
 import {
   getLocalAudioBookCoverUrl,
@@ -90,6 +92,13 @@ startAppListening({
           `Deleting ${deletedLocalBooks.length} that have been deleted from server`,
         )
         await deleteBooks(deletedLocalBooks)
+        if (Platform.OS === "android") {
+          await Promise.all(
+            deletedLocalBooks.map((uuid) =>
+              Storyteller.removeKoreaderSyncConfiguration(uuid),
+            ),
+          )
+        }
 
         logger.debug(
           `Inserting ${newServerBooks.length} books newly added to server`,
@@ -144,6 +153,13 @@ startAppListening({
         `Deleting ${deletedLocalBooks.length} that have been deleted from server`,
       )
       await deleteBooks(deletedLocalBooks)
+      if (Platform.OS === "android") {
+        await Promise.all(
+          deletedLocalBooks.map((uuid) =>
+            Storyteller.removeKoreaderSyncConfiguration(uuid),
+          ),
+        )
+      }
       logger.debug(
         `Detaching ${preservedDeletedBooks.length} that have been deleted from the server`,
       )
@@ -198,6 +214,9 @@ startAppListening({
         const position = await getBookPosition(oldUuid)
         const localBook = await getBook(oldUuid)
         await deleteBook(oldUuid)
+        if (Platform.OS === "android") {
+          await Storyteller.removeKoreaderSyncConfiguration(oldUuid)
+        }
         let serverPosition = { ...book.position }
         if (position) {
           serverPosition ??= {

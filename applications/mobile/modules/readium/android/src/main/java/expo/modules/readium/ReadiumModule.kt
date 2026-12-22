@@ -2,8 +2,11 @@
 
 package expo.modules.readium
 
+import android.os.Handler
+import android.os.Looper
 import android.os.Build
 import androidx.annotation.RequiresApi
+import expo.modules.kotlin.exception.Exceptions
 import expo.modules.kotlin.functions.Coroutine
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
@@ -24,8 +27,18 @@ import androidx.core.graphics.toColorInt
 import org.readium.r2.shared.util.Url
 import org.readium.r2.shared.util.fromEpubHref
 
+internal fun deliverKoreaderStatusEvent(isObserving: Boolean, emit: () -> Unit) {
+    if (!isObserving) return
+    try {
+        emit()
+    } catch (_: IllegalArgumentException) {
+        // Expo rejects events queued by a module whose registry is being torn down.
+    }
+}
+
 class ReadiumModule : Module(), Listener {
     private lateinit var player: AudiobookPlayer
+    private var koreaderStatusObserver: AutoCloseable? = null
 
     // Each module class must implement the definition function. The definition consists of
     // components
@@ -43,7 +56,91 @@ class ReadiumModule : Module(), Listener {
         // The module will be accessible from `requireNativeModule('Readium')` in JavaScript.
         Name("Readium")
 
-        Events("clipChanged", "isPlayingChanged", "positionChanged", "sleepTimerExpired", "trackChanged")
+        Events(
+            "clipChanged", "isPlayingChanged", "positionChanged", "sleepTimerExpired",
+            "trackChanged", "koreaderSyncStatusChanged",
+        )
+
+        OnStartObserving {
+            if (koreaderStatusObserver == null) {
+                koreaderStatusObserver = KoreaderSyncStore.observeStatus { status ->
+                    Handler(Looper.getMainLooper()).post {
+                        deliverKoreaderStatusEvent(koreaderStatusObserver != null) {
+                            sendEvent("koreaderSyncStatusChanged", status.toMap())
+                        }
+                    }
+                }
+            }
+        }
+
+        OnStopObserving {
+            val observer = koreaderStatusObserver
+            koreaderStatusObserver = null
+            observer?.close()
+        }
+
+        AsyncFunction("setKoreaderSyncConfiguration") {
+                bookUuid: String, enabled: Boolean, receiverBaseUrl: String,
+                receiverInstanceId: String, receiverBookId: String ->
+            val context = appContext.reactContext ?: throw Exceptions.ReactContextLost()
+            KoreaderSyncStore.set(
+                context,
+                bookUuid,
+                KoreaderSyncConfiguration(
+                    enabled, receiverBaseUrl, receiverInstanceId, receiverBookId,
+                ),
+            )
+        }
+
+        AsyncFunction("removeKoreaderSyncConfiguration") { bookUuid: String ->
+            val context = appContext.reactContext ?: throw Exceptions.ReactContextLost()
+            KoreaderSyncStore.remove(context, bookUuid)
+        }
+
+        AsyncFunction("replaceAllKoreaderSyncConfigurations") {
+                configurations: List<Map<String, Any?>> ->
+            val context = appContext.reactContext ?: throw Exceptions.ReactContextLost()
+            val snapshot = configurations.associate { item ->
+                val bookUuid = item["bookUuid"] as? String
+                    ?: throw IllegalArgumentException("Configuration missing bookUuid")
+                bookUuid to KoreaderSyncConfiguration(
+                    enabled = item["enabled"] as? Boolean
+                        ?: throw IllegalArgumentException("Configuration missing enabled"),
+                    receiverBaseUrl = item["receiverBaseUrl"] as? String
+                        ?: throw IllegalArgumentException("Configuration missing receiverBaseUrl"),
+                    receiverInstanceId = item["receiverInstanceId"] as? String
+                        ?: throw IllegalArgumentException("Configuration missing receiverInstanceId"),
+                    receiverBookId = item["receiverBookId"] as? String
+                        ?: throw IllegalArgumentException("Configuration missing receiverBookId"),
+                )
+            }
+            KoreaderSyncStore.replaceAll(context, snapshot)
+        }
+
+        AsyncFunction("getKoreaderSyncStatus") { ->
+            val context = appContext.reactContext ?: throw Exceptions.ReactContextLost()
+            KoreaderSyncStore.getStatus(context).toMap()
+        }
+
+        AsyncFunction("retryKoreaderSync") { ->
+            player.retryKoreaderSync()
+        }
+
+        AsyncFunction("setKoreaderBenchmarkDiagnostics") { enabled: Boolean, scenario: String ->
+            KoreaderBenchmarkEvidence.collector.configure(
+                scenario = scenario.takeIf { enabled },
+                device = if (enabled) mapOf(
+                    "deviceId" to Build.DEVICE,
+                    "model" to Build.MODEL,
+                    "osVersion" to Build.VERSION.RELEASE,
+                    "buildId" to Build.DISPLAY,
+                ) else emptyMap(),
+            )
+        }
+
+        AsyncFunction("getKoreaderBenchmarkEvidence") { ->
+            KoreaderBenchmarkEvidence.collector.snapshot()
+        }
 
         AsyncFunction("getIsPlaying") { ->
             player.getIsPlaying()

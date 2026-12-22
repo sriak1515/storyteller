@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+TAG = re.compile(
+    r"^mobile-v((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))-ko\.([1-9][0-9]*)$"
+)
+
+
+def git(root: Path, *arguments: str) -> str:
+    return subprocess.check_output(
+        ["git", "-C", root, *arguments], text=True, stderr=subprocess.DEVNULL
+    ).strip()
+
+
+def sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def generate(tag: str, apk: Path, kostoryteller: Path, output: Path):
+    match = TAG.fullmatch(tag)
+    if not match:
+        raise ValueError("tag must match mobile-v<upstream-semver>-ko.<sequence>")
+    root = Path(__file__).resolve().parent.parent
+    revision = os.environ.get("STORYTELLER_RELEASE_REVISION", "")
+    workflow_tag = os.environ.get("STORYTELLER_RELEASE_TAG", "")
+    if revision or workflow_tag:
+        if not re.fullmatch(r"[a-f0-9]{40}", revision) or workflow_tag != tag:
+            raise ValueError("workflow revision and tag are invalid")
+    else:
+        revision = git(root, "rev-parse", "HEAD")
+        if (
+            git(root, "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}")
+            != revision
+        ):
+            raise ValueError("mobile tag must resolve to HEAD")
+
+    release = json.loads(
+        (root / "applications/mobile/kostoryteller-release.json").read_text()
+    )
+    package = json.loads((root / "applications/mobile/package.json").read_text())
+    expected_version = f"{match.group(1)}-ko.{match.group(5)}"
+    if (
+        release["upstreamVersion"] != match.group(1)
+        or release["downstreamSequence"] != int(match.group(5))
+        or release["versionName"] != expected_version
+        or package["version"] != match.group(1)
+    ):
+        raise ValueError("mobile tag and tracked release metadata do not agree")
+
+    if kostoryteller.is_file():
+        # Generated only after the separate pinned integration job succeeds.
+        environment = json.loads(kostoryteller.read_text())
+        if (
+            environment["schemaVersion"] != 1
+            or environment["storytellerRevision"] != revision
+            or environment["storytellerMobileVersion"] != match.group(1)
+            or not re.fullmatch(
+                r"[a-f0-9]{40}", environment["kostorytellerRevision"]
+            )
+        ):
+            raise ValueError("integration record does not match the release revision and version")
+    else:
+        source = (kostoryteller / "storyteller-source.sh").read_text()
+        pin = re.fullmatch(
+            r"STORYTELLER_REPOSITORY='[^'\n]+'\n"
+            r"STORYTELLER_REVISION='([a-f0-9]{40})'\n?",
+            source,
+        )
+        if not pin or pin.group(1) != revision:
+            raise ValueError("KOStoryteller does not pin the tagged Storyteller revision")
+        environment = json.loads(
+            (kostoryteller / "release/environment.json").read_text()
+        )
+    if not apk.is_file() or apk.stat().st_size == 0:
+        raise ValueError("a non-empty signed APK is required")
+    apk_name = f"kostoryteller-{expected_version}.apk"
+    if apk.name != apk_name:
+        raise ValueError(f"APK must be named {apk_name}")
+
+    apk_sha = sha256(apk)
+    checksum = output / f"{apk_name}.sha256"
+    manifest_path = output / f"kostoryteller-{expected_version}-tested-set.json"
+    notes_path = output / f"kostoryteller-{expected_version}-release-notes.md"
+    output.mkdir(parents=True, exist_ok=True)
+    checksum.write_text(f"{apk_sha}  {apk_name}\n")
+    fingerprint = release["signingCertificateSha256"].replace(":", "")
+    manifest = {
+        "schemaVersion": 1,
+        "component": "mobile",
+        "tag": tag,
+        "sourceRevision": revision,
+        "supportedProtocolVersions": environment["supportedProtocolVersions"],
+        "tested": True,
+        "testedKoreader": environment["testedKoreader"],
+        "storyteller": {
+            "revision": revision,
+            "mobileVersion": release["upstreamVersion"],
+            "upstreamVersion": release["upstreamVersion"],
+            "downstreamSequence": release["downstreamSequence"],
+            "android": {
+                "applicationId": "io.raph.kostoryteller",
+                "versionCode": release["versionCode"],
+                "certificateSha256": fingerprint,
+            },
+        },
+        "artifacts": [
+            {"name": apk_name, "sha256": apk_sha},
+            {"name": checksum.name, "sha256": sha256(checksum)},
+        ],
+    }
+    koreader = environment["testedKoreader"]
+    protocols = ", ".join(
+        str(value) for value in environment["supportedProtocolVersions"]
+    )
+    notes = f"""# KOStoryteller mobile {expected_version}
+
+- Tag: `{tag}`
+- Storyteller revision: `{revision}`
+- Upstream baseline: `{release["upstreamVersion"]}`
+- Downstream sequence: `{release["downstreamSequence"]}`
+- Android application ID: `io.raph.kostoryteller`
+- Android version code: `{release["versionCode"]}`
+- Signing certificate SHA-256: `{release["signingCertificateSha256"]}`
+- APK SHA-256: `{apk_sha}`
+- Supported protocol versions: {protocols}
+- Tested KOReader: {koreader["version"]} at `{koreader["revision"]}` ({koreader["platform"]})
+
+This exact component set passed pinned integration verification. Other releases
+that share a supported protocol version are compatible but are not claimed as
+this exact tested set. Android rollback is forward-only with a higher version
+code; retain app data and install a superseding build rather than downgrading.
+"""
+    manifest_path.write_text(f"{json.dumps(manifest, indent=2)}\n")
+    notes_path.write_text(notes)
+    return checksum, manifest_path, notes_path
+
+
+def main() -> int:
+    if len(sys.argv) != 5:
+        print(
+            f"usage: {sys.argv[0]} <mobile-tag> <apk> <integration.json|kostoryteller-checkout> <output-directory>",
+            file=sys.stderr,
+        )
+        return 64
+    try:
+        paths = generate(
+            sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4])
+        )
+    except (
+        KeyError,
+        OSError,
+        subprocess.CalledProcessError,
+        TypeError,
+        ValueError,
+        json.JSONDecodeError,
+    ) as error:
+        print(error, file=sys.stderr)
+        return 65
+    for path in paths:
+        print(path)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -90,6 +90,7 @@ export type ReadiumLink = {
 export type ReadiumClip = {
   relativeUrl: string
   fragmentId: string
+  textResource?: string
   start: number
   end: number
   duration: number

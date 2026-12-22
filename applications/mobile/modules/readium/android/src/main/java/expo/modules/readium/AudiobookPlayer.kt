@@ -14,6 +14,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.KeyEvent
 import android.util.Log
 import androidx.annotation.RequiresApi
@@ -29,6 +30,7 @@ import androidx.core.net.toUri
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.Player
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.CommandButton
@@ -70,6 +72,16 @@ import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.ExperimentalTime
 import kotlin.time.Instant
+
+internal val APP_SESSION_COMMANDS = listOf(
+    "TRACK_LOAD_STARTED",
+    "SCHEDULE_CLIP_EVENT",
+    "CANCEL_CLIP_EVENT",
+    "KOREADER_SYNC_RETRY",
+)
+
+internal fun isUserPlaybackChange(reason: Int) =
+    reason == Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST
 
 data class Track(
     val uri: Uri,
@@ -148,6 +160,8 @@ interface Listener : Player.Listener {
 val interruptionInterval = 5.minutes
 private const val SCHEDULED_CLIP_EVENT_IMMEDIATE_THRESHOLD_MS = 50L
 
+internal fun keepPlaybackServiceAfterTaskRemoved(isPlaying: Boolean) = isPlaying
+
 @androidx.annotation.OptIn(UnstableApi::class)
 class PlaybackService : MediaLibraryService() {
     companion object {
@@ -167,6 +181,11 @@ class PlaybackService : MediaLibraryService() {
     private var player: ExoPlayer? = null
     private var mediaIdToClips = mapOf<String, List<OverlayPar>>()
     private var clipEventMessage: PlayerMessage? = null
+    private lateinit var koreaderSyncSender: KoreaderSyncSender
+    private lateinit var koreaderSyncTransport: AndroidKoreaderTransport
+    private lateinit var koreaderSyncScheduler: AndroidKoreaderScheduler
+    private lateinit var koreaderConfigurationCache: KoreaderConfigurationCache
+    private var koreaderConfigurationObserver: AutoCloseable? = null
 
     @Volatile
     private var appControllerCount = 0
@@ -245,6 +264,24 @@ class PlaybackService : MediaLibraryService() {
             .setName("Storyteller")
             .build()
 
+        koreaderSyncTransport = AndroidKoreaderTransport()
+        koreaderSyncScheduler = AndroidKoreaderScheduler()
+        koreaderSyncSender = KoreaderSyncSender(
+            transport = koreaderSyncTransport,
+            scheduler = koreaderSyncScheduler,
+            benchmark = KoreaderBenchmarkEvidence.collector,
+            onStatus = { KoreaderSyncStore.setStatus(this, it) },
+        )
+        koreaderConfigurationCache = KoreaderConfigurationCache { bookUuid ->
+            KoreaderSyncStore.get(this, bookUuid)
+        }
+        koreaderConfigurationObserver = KoreaderSyncStore.observeConfigurations {
+            runOnPlayerLooper(player) {
+                koreaderConfigurationCache.invalidate()
+                reconcileKoreaderConfiguration(player)
+            }
+        }
+
         // Consume Android Auto resume seeks once ExoPlayer has prepared the new
         // queue. Doing this before STATE_READY risks the seek being overwritten
         // by the timeline transition to track 0 at position 0.
@@ -266,7 +303,95 @@ class PlaybackService : MediaLibraryService() {
         // this no-ops.
         player.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
-                if (isPlaying) maybeStartAndroidAutoSession()
+                if (isPlaying) {
+                    maybeStartAndroidAutoSession()
+                    offerCurrentKoreaderClip(player)
+                } else if (!player.playWhenReady) {
+                    val corrected = koreaderSyncSender.invalidatePreemption(
+                        actual = { koreaderSyncSender.offerInactive(releaseAfterFinal = false) },
+                    )
+                    if (!corrected) koreaderSyncSender.offerInactive(releaseAfterFinal = false)
+                }
+            }
+
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                if (!isUserPlaybackChange(reason)) return
+                if (playWhenReady) offerCurrentKoreaderClip(player, retryBlocked = true)
+                else {
+                    val corrected = koreaderSyncSender.invalidatePreemption(
+                        actual = { koreaderSyncSender.retryBlockedInactive() },
+                    )
+                    if (!corrected) koreaderSyncSender.retryBlockedInactive()
+                }
+            }
+
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int,
+            ) {
+                val corrected = koreaderSyncSender.invalidatePreemption(actual = {
+                    if (player.isPlaying) offerCurrentKoreaderClip(
+                        player,
+                        retryBlocked = reason == Player.DISCONTINUITY_REASON_SEEK,
+                    )
+                    else koreaderSyncSender.retryBlockedInactive()
+                })
+                if (!corrected) {
+                    if (player.isPlaying) offerCurrentKoreaderClip(
+                        player,
+                        retryBlocked = reason == Player.DISCONTINUITY_REASON_SEEK,
+                    )
+                    else koreaderSyncSender.retryBlockedInactive()
+                }
+            }
+
+            override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
+                val handler = Handler(player.applicationLooper)
+                val corrected = koreaderSyncSender.invalidatePreemption(
+                    actual = {
+                        if (player.isPlaying) offerCurrentKoreaderClip(player, schedulePrediction = false)
+                        else koreaderSyncSender.offerInactive(releaseAfterFinal = false)
+                    },
+                    afterCorrection = {
+                        if (this@PlaybackService.player === player && mediaSession?.player === player &&
+                            player.isPlaying
+                        ) offerCurrentKoreaderClip(player, sendCurrent = false)
+                    },
+                    dispatchAfterCorrection = { action -> handler.post { action() } },
+                )
+                if (!corrected && player.isPlaying) {
+                    offerCurrentKoreaderClip(player, sendCurrent = false)
+                }
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_READY) return
+                val finalState = playbackState == Player.STATE_ENDED || playbackState == Player.STATE_IDLE
+                if (!finalState) {
+                    koreaderSyncSender.invalidatePreemption(
+                        actual = { if (player.playWhenReady) offerCurrentKoreaderClip(player) },
+                    )
+                    return
+                }
+                val corrected = koreaderSyncSender.invalidatePreemption(
+                    actual = { koreaderSyncSender.offerInactive(releaseAfterFinal = finalState) },
+                    unsupportedState = true,
+                )
+                if (!corrected) koreaderSyncSender.offerInactive(releaseAfterFinal = finalState)
+            }
+
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                val corrected = koreaderSyncSender.invalidatePreemption(
+                    actual = { if (player.isPlaying) offerCurrentKoreaderClip(player) },
+                )
+                if (!corrected && player.isPlaying) offerCurrentKoreaderClip(player)
+            }
+
+            override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+                if (timeline.isEmpty) {
+                    koreaderSyncSender.offerInactive(releaseAfterFinal = true)
+                }
             }
         })
 
@@ -356,23 +481,23 @@ class PlaybackService : MediaLibraryService() {
 
     /** Called when swiping the activity away from recents. */
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // If the player is playing, trigger a pause so that the
-        // app will save the position
-        mediaSession?.run {
-            if (player.isPlaying) {
-                player.pause()
-            }
-        }
         super.onTaskRemoved(rootIntent)
-
-        release()
-        stopSelf()
+        if (!keepPlaybackServiceAfterTaskRemoved(player?.isPlaying == true)) {
+            release()
+            stopSelf()
+        }
     }
 
     // Remember to release the player and media session in onDestroy
     override fun onDestroy() {
-        super.onDestroy()
+        koreaderConfigurationObserver?.close()
+        koreaderConfigurationObserver = null
+        if (::koreaderConfigurationCache.isInitialized) koreaderConfigurationCache.invalidate()
+        if (::koreaderSyncSender.isInitialized) koreaderSyncSender.cancel()
+        if (::koreaderSyncTransport.isInitialized) koreaderSyncTransport.close()
+        if (::koreaderSyncScheduler.isInitialized) koreaderSyncScheduler.close()
         release()
+        super.onDestroy()
     }
 
     private fun release() {
@@ -400,6 +525,7 @@ class PlaybackService : MediaLibraryService() {
             mediaIdToClipsMutable[clip.audioResource] = trackClips
         }
         mediaIdToClips = mediaIdToClipsMutable
+        player?.takeIf { it.isPlaying }?.let(::offerCurrentKoreaderClip)
     }
 
     private fun seedReadaloudClips(bookUuid: String) {
@@ -445,6 +571,115 @@ class PlaybackService : MediaLibraryService() {
                 )
             }
         )
+        player?.let { player ->
+            runOnPlayerLooper(player) {
+                val callbackElapsedMs = SystemClock.elapsedRealtime()
+                val bookUuid = player.currentMediaItem?.mediaMetadata?.extras?.getString("bookUuid")
+                val configuration = bookUuid?.let { koreaderConfigurationCache.get(it) }
+                if (player.isPlaying && bookUuid != null && configuration?.enabled == true) {
+                    val lateByMs = ((player.currentPosition - (clip.start * 1_000).roundToLong()) /
+                        player.playbackParameters.speed).coerceAtLeast(0f).roundToLong()
+                    koreaderSyncSender.offerActive(
+                        bookUuid,
+                        configuration,
+                        clip,
+                        expectedBoundaryElapsedMs = callbackElapsedMs - lateByMs,
+                        callbackElapsedMs = callbackElapsedMs,
+                        playbackRate = player.playbackParameters.speed,
+                    )
+                    scheduleKoreaderPreemption(player, bookUuid, configuration, clip)
+                }
+            }
+        }
+    }
+
+    private fun runOnPlayerLooper(player: Player, action: () -> Unit) {
+        if (Looper.myLooper() == player.applicationLooper) action()
+        else Handler(player.applicationLooper).post(action)
+    }
+
+    private fun reconcileKoreaderConfiguration(player: ExoPlayer) {
+        val bookUuid = player.currentMediaItem?.mediaMetadata?.extras?.getString("bookUuid") ?: return
+        val configuration = koreaderConfigurationCache.get(bookUuid)
+        koreaderSyncSender.configurationChanged(bookUuid, configuration)
+        if (player.isPlaying && configuration?.enabled == true) offerCurrentKoreaderClip(player)
+    }
+
+    private fun offerCurrentKoreaderClip(
+        player: ExoPlayer,
+        retryBlocked: Boolean = false,
+        sendCurrent: Boolean = true,
+        schedulePrediction: Boolean = true,
+    ) {
+        val item = player.currentMediaItem ?: return
+        val bookUuid = item.mediaMetadata.extras?.getString("bookUuid") ?: return
+        val configuration = koreaderConfigurationCache.get(bookUuid)?.takeIf { it.enabled } ?: run {
+            koreaderSyncSender.configurationChanged(bookUuid, null)
+            return
+        }
+        val clips = mediaIdToClips[item.mediaId] ?: return
+        val clip = searchForClip(clips, player.currentPosition / 1000.0) ?: return
+        if (sendCurrent) {
+            if (retryBlocked) koreaderSyncSender.retryBlockedActive(bookUuid, configuration, clip)
+            else koreaderSyncSender.offerActive(
+                bookUuid, configuration, clip, playbackRate = player.playbackParameters.speed,
+            )
+        }
+        if (schedulePrediction) scheduleKoreaderPreemption(player, bookUuid, configuration, clip)
+    }
+
+    private fun scheduleKoreaderPreemption(
+        player: ExoPlayer,
+        bookUuid: String,
+        configuration: KoreaderSyncConfiguration,
+        current: OverlayPar,
+    ) {
+        val currentItem = player.currentMediaItem ?: return
+        val trackClips = mediaIdToClips[currentItem.mediaId] ?: return
+        val clipIndex = trackClips.indexOf(current)
+        val sameTrackNext = trackClips.getOrNull(clipIndex + 1)
+        val next = sameTrackNext ?: player.currentMediaItemIndex.takeIf { it + 1 < player.mediaItemCount }
+            ?.let { mediaIdToClips[player.getMediaItemAt(it + 1).mediaId]?.firstOrNull() }
+            ?: return
+        if (sameTrackNext == null && next.start > 0.05) return
+        val boundaryPositionMs = if (sameTrackNext != null) {
+            (next.start * 1_000).roundToLong()
+        } else {
+            player.duration.takeIf { it > 0 } ?: return
+        }
+        koreaderSyncSender.schedulePreemption(
+            bookUuid = bookUuid,
+            config = configuration,
+            current = current,
+            next = next,
+            playbackPositionMs = player.currentPosition,
+            boundaryPositionMs = boundaryPositionMs,
+            isPlaying = player.isPlaying,
+            playbackSpeed = player.playbackParameters.speed,
+            verifiedConfiguration = configuration.enabled,
+            playbackScheduler = KoreaderPlaybackScheduler { positionMs, action ->
+                val message = player.createMessage { _, _ ->
+                    runOnPlayerLooper(player) { action(player.currentPosition) }
+                }
+                    .setPosition(player.currentMediaItemIndex, positionMs)
+                    .setDeleteAfterDelivery(true)
+                    .send()
+                KoreaderCancelable { message.cancel() }
+            },
+        )
+    }
+
+    private fun retryKoreaderSync(player: Player) {
+        val item = player.currentMediaItem ?: return
+        val bookUuid = item.mediaMetadata.extras?.getString("bookUuid") ?: return
+        val configuration = koreaderConfigurationCache.get(bookUuid)?.takeIf { it.enabled } ?: return
+        if (!player.isPlaying) {
+            koreaderSyncSender.retryInactive(bookUuid, configuration)
+            return
+        }
+        val clips = mediaIdToClips[item.mediaId] ?: return
+        val clip = searchForClip(clips, player.currentPosition / 1000.0) ?: return
+        koreaderSyncSender.retryActive(bookUuid, configuration, clip)
     }
 
     private fun categoryItem(
@@ -787,6 +1022,8 @@ class PlaybackService : MediaLibraryService() {
                     SessionResult(SessionResult.RESULT_SUCCESS)
                 )
                 when (customCommand.customAction) {
+                    "KOREADER_SYNC_RETRY" -> retryKoreaderSync(session.player)
+
                     "TRACK_LOAD_STARTED" -> {
                         val trackCount = args.getInt("trackCount")
                         val bookUuid = args.getString("bookUuid") ?: return result
@@ -888,12 +1125,12 @@ class PlaybackService : MediaLibraryService() {
                     }
                 }
 
-                val availableSessionCommands =
+                val sessionCommands =
                     MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS.buildUpon()
-                        .add(SessionCommand("TRACK_LOAD_STARTED", Bundle.EMPTY))
-                        .add(SessionCommand("SCHEDULE_CLIP_EVENT", Bundle.EMPTY))
-                        .add(SessionCommand("CANCEL_CLIP_EVENT", Bundle.EMPTY))
-                        .build()
+                APP_SESSION_COMMANDS.forEach { action ->
+                    sessionCommands.add(SessionCommand(action, Bundle.EMPTY))
+                }
+                val availableSessionCommands = sessionCommands.build()
 
                 val availablePlayerCommands =
                     MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS.buildUpon()
@@ -1141,6 +1378,13 @@ class AudiobookPlayer(
         val track = getCurrentTrack() ?: return null
         val trackClips = relativeUriToClips[track.relativeUri] ?: return null
         return searchForClip(trackClips, getPosition())
+    }
+
+    fun retryKoreaderSync() {
+        controller?.sendCustomCommand(
+            SessionCommand("KOREADER_SYNC_RETRY", Bundle.EMPTY),
+            Bundle.EMPTY,
+        )
     }
 
     fun getCurrentTrack(): Track? {

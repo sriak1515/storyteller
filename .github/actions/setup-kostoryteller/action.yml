@@ -1,0 +1,46 @@
+name: Set up KOStoryteller
+description: Install Node and workspace dependencies, with Android tooling when requested
+inputs:
+  android:
+    description: Install the Android SDK and Java
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      with:
+        node-version: '24.8.0'
+
+    - if: inputs.android == 'true'
+      uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+      with:
+        distribution: temurin
+        java-version: '17'
+
+    - if: inputs.android == 'true'
+      shell: bash
+      run: |
+        df -h "$PWD"
+        sudo rm -rf -- /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+        for ndk in "${ANDROID_HOME:?}"/ndk/*; do
+          [[ -d "$ndk" ]] || continue
+          case "${ndk##*/}" in
+            27.1.12297006|27.0.12077973) ;;
+            *) sudo rm -rf -- "$ndk" ;;
+          esac
+        done
+        df -h "$PWD"
+        # sdkmanager can close stdin before yes completes. Check sdkmanager's status.
+        sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+        (set +o pipefail; yes | "$sdkmanager" --licenses >/dev/null)
+        "$sdkmanager" 'build-tools;36.0.0' 'build-tools;35.0.0' 'cmake;3.22.1' \
+          'ndk;27.1.12297006' 'ndk;27.0.12077973' 'platform-tools' \
+          'platforms;android-35' 'platforms;android-36'
+
+    - shell: bash
+      env:
+        HUSKY: '0'
+      run: |
+        npm install --global corepack@0.34.0
+        corepack enable
+        yarn install --immutable

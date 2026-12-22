@@ -3,6 +3,8 @@ import "react-native-get-random-values"
 
 import { addSleepTimerEventListeners } from "./events/sleepTimerEvents"
 import { addStorytellerEventListeners } from "./events/storytellerEvents"
+import { startNativeKoreaderSync } from "./koreaderSync/runtime"
+import { koreaderSyncSlice } from "./koreaderSync/slice"
 import "./listeners/bookDetailListener"
 import "./listeners/bookImportedListener"
 import "./listeners/bookOpenListener"
@@ -25,6 +27,7 @@ import { sleepTimerSlice } from "./slices/sleepTimerSlice"
 export const store = configureStore({
   reducer: {
     bookshelf: bookshelfSlice.reducer,
+    koreaderSync: koreaderSyncSlice.reducer,
     sleepTimer: sleepTimerSlice.reducer,
     [serverApi.reducerPath]: serverApi.reducer,
     [localApi.reducerPath]: localApi.reducer,
@@ -43,3 +46,4 @@ export const store = configureStore({
 
 addStorytellerEventListeners(store)
 addSleepTimerEventListeners(store)
+startNativeKoreaderSync(store)
