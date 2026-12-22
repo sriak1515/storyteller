@@ -1,10 +1,6 @@
 name: Verify KOStoryteller
 
 on:
-  push:
-    branches: [kostoryteller]
-  pull_request:
-    branches: [kostoryteller]
   workflow_dispatch:
 
 permissions:
