@@ -1,0 +1,59 @@
+name: Verify KOStoryteller
+
+on:
+  push:
+    branches: [kostoryteller]
+  pull_request:
+    branches: [kostoryteller]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-kostoryteller-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fast:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      android: ${{ steps.changes.outputs.android }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check whether Android verification is needed
+        id: changes
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          android=true
+          if [[ -n "$BASE" ]] && git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            changes=$(git diff --name-only "$BASE" HEAD -- . \
+              ':(exclude)applications/mobile/app/**' \
+              ':(exclude)applications/mobile/components/**')
+            if [[ -z "$changes" ]]; then
+              android=false
+            fi
+          fi
+          echo "android=$android" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/setup-kostoryteller
+      - run: scripts/verify-kostoryteller-in-container fast
+
+  android:
+    needs: fast
+    if: needs.fast.outputs.android == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-kostoryteller
+        with:
+          android: 'true'
+      - run: scripts/verify-kostoryteller-in-container android

@@ -2,7 +2,7 @@
 set -eu
 
 if [ "$#" -ne 3 ]; then
-    echo "usage: $0 <mobile-tag> <kostoryteller-checkout> <output-directory>" >&2
+    echo "usage: $0 <mobile-tag> <integration.json|kostoryteller-checkout> <output-directory>" >&2
     exit 64
 fi
 

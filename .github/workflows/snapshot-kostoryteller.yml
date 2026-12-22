@@ -1,0 +1,38 @@
+name: Build signed KOStoryteller snapshot
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: snapshot-kostoryteller-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  snapshot:
+    if: github.ref == 'refs/heads/kostoryteller'
+    environment: mobile-snapshot
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-kostoryteller
+        with:
+          android: 'true'
+      - name: Build and inspect the signed APK
+        env:
+          MOBILE_KEYSTORE_BASE64: ${{ secrets.MOBILE_KEYSTORE_BASE64 }}
+          MOBILE_KEYSTORE_PASSWORD: ${{ secrets.MOBILE_KEYSTORE_PASSWORD }}
+          MOBILE_KEY_ALIAS: ${{ secrets.MOBILE_KEY_ALIAS }}
+          MOBILE_KEY_PASSWORD: ${{ secrets.MOBILE_KEY_PASSWORD }}
+        run: scripts/with-kostoryteller-signing scripts/build-kostoryteller-snapshot "$GITHUB_SHA" artifacts/mobile-snapshot
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: kostoryteller-mobile-snapshot-${{ github.sha }}
+          path: artifacts/mobile-snapshot
+          if-no-files-found: error
+          retention-days: 14

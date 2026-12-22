@@ -67,13 +67,13 @@ class GenerateKostorytellerReleaseTest(unittest.TestCase):
         self.apk = Path(self.temporary.name) / "kostoryteller-2.11.1-ko.1.apk"
         self.apk.write_bytes(b"signed apk")
 
-    def generate(self, tag="mobile-v2.11.1-ko.1"):
+    def generate(self, tag="mobile-v2.11.1-ko.1", integration=None):
         return subprocess.run(
             [
                 self.root / "scripts/generate-kostoryteller-release",
                 tag,
                 self.apk,
-                self.ko,
+                integration or self.ko,
                 self.output,
             ],
             text=True,
@@ -94,6 +94,24 @@ class GenerateKostorytellerReleaseTest(unittest.TestCase):
         self.assertEqual(manifest["supportedProtocolVersions"], [1])
         self.assertEqual(manifest["storyteller"]["android"]["versionCode"], 2110101)
         self.assertEqual(manifest["artifacts"][0]["sha256"], apk_sha)
+
+    def test_requires_integration_record_for_the_exact_revision(self):
+        integration = Path(self.temporary.name) / "integration.json"
+        record = json.loads((self.ko / "release/environment.json").read_text())
+        record.update(
+            schemaVersion=1,
+            kostorytellerRevision="1" * 40,
+            storytellerRevision="0" * 40,
+            storytellerMobileVersion="2.11.1",
+        )
+        integration.write_text(json.dumps(record))
+        result = self.generate(integration=integration)
+        self.assertEqual(result.returncode, 65, result.stderr)
+        self.assertFalse(self.output.exists())
+        record["storytellerRevision"] = self.revision
+        integration.write_text(json.dumps(record))
+        result = self.generate(integration=integration)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_rejects_tag_metadata_or_kostoryteller_pin_mismatch(self):
         self.assertEqual(self.generate("mobile-v2.11.1-ko.01").returncode, 65)

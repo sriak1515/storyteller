@@ -58,17 +58,30 @@ def generate(tag: str, apk: Path, kostoryteller: Path, output: Path):
     ):
         raise ValueError("mobile tag and tracked release metadata do not agree")
 
-    source = (kostoryteller / "storyteller-source.sh").read_text()
-    pin = re.fullmatch(
-        r"STORYTELLER_REPOSITORY='[^'\n]+'\n"
-        r"STORYTELLER_REVISION='([a-f0-9]{40})'\n?",
-        source,
-    )
-    if not pin or pin.group(1) != revision:
-        raise ValueError("KOStoryteller does not pin the tagged Storyteller revision")
-    environment = json.loads(
-        (kostoryteller / "release/environment.json").read_text()
-    )
+    if kostoryteller.is_file():
+        # Generated only after the separate pinned integration job succeeds.
+        environment = json.loads(kostoryteller.read_text())
+        if (
+            environment["schemaVersion"] != 1
+            or environment["storytellerRevision"] != revision
+            or environment["storytellerMobileVersion"] != match.group(1)
+            or not re.fullmatch(
+                r"[a-f0-9]{40}", environment["kostorytellerRevision"]
+            )
+        ):
+            raise ValueError("integration record does not match the release revision and version")
+    else:
+        source = (kostoryteller / "storyteller-source.sh").read_text()
+        pin = re.fullmatch(
+            r"STORYTELLER_REPOSITORY='[^'\n]+'\n"
+            r"STORYTELLER_REVISION='([a-f0-9]{40})'\n?",
+            source,
+        )
+        if not pin or pin.group(1) != revision:
+            raise ValueError("KOStoryteller does not pin the tagged Storyteller revision")
+        environment = json.loads(
+            (kostoryteller / "release/environment.json").read_text()
+        )
     if not apk.is_file() or apk.stat().st_size == 0:
         raise ValueError("a non-empty signed APK is required")
     apk_name = f"kostoryteller-{expected_version}.apk"
@@ -136,7 +149,7 @@ code; retain app data and install a superseding build rather than downgrading.
 def main() -> int:
     if len(sys.argv) != 5:
         print(
-            f"usage: {sys.argv[0]} <mobile-tag> <apk> <kostoryteller-checkout> <output-directory>",
+            f"usage: {sys.argv[0]} <mobile-tag> <apk> <integration.json|kostoryteller-checkout> <output-directory>",
             file=sys.stderr,
         )
         return 64
