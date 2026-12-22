@@ -1,8 +1,6 @@
 name: Release KOStoryteller
 
 on:
-  push:
-    tags: ['mobile-v*-ko.*']
   workflow_dispatch:
 
 permissions:
